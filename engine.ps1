@@ -3,13 +3,12 @@
   Equicord Plugin Hub — установка и автообновление плагинов для Equicord (Discord), всё в одном файле.
   Плагины берутся из репозитория https://github.com/mancer1033/plugins
   Всё остальное (Git, Node.js, pnpm, Equicord) скачивается автоматически. Права администратора не нужны.
-  Тихий режим для планировщика: -Auto
+  Плановые проверки обновлений выполняет GUI-лаунчер после явного включения пользователем.
 #>
 param(
     [string]$Source = "",        # свой источник плагинов: папка / архив / GitHub-репозиторий / zip-ссылка
     [string]$EquicordPath = "",  # куда скачать Equicord (по умолчанию C:\Users\<вы>\Equicord)
     [string]$Proxy = "",         # прокси, например http://127.0.0.1:8080
-    [switch]$Auto,
     [string]$Action = ""
 )
 
@@ -39,7 +38,6 @@ $SelfPath   = $env:EQ_SELF
 $DataDir    = Join-Path $env:LOCALAPPDATA "EquicordInstaller"
 $ToolsDir   = Join-Path $DataDir "tools"
 $ConfigFile = Join-Path $DataDir "config.json"
-$LogFile    = Join-Path $DataDir "update.log"
 $RepoUrl    = "https://github.com/Equicord/Equicord.git"
 $DefaultSource = "https://github.com/mancer1033/plugins"
 $TaskName   = "EquicordPluginsAutoUpdate"
@@ -132,21 +130,6 @@ function GitOut([string]$cwd, [string[]]$a) {
         if ($LASTEXITCODE -ne 0) { return $null }
         return ($o | Out-String).Trim()
     } finally { $ErrorActionPreference = $old }
-}
-
-function Notify([string]$title, [string]$text) {
-    if (-not $Auto) { return }
-    try {
-        Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-        $n = New-Object System.Windows.Forms.NotifyIcon
-        $n.Icon = [System.Drawing.SystemIcons]::Information
-        $n.BalloonTipTitle = $title
-        $n.BalloonTipText = $text
-        $n.Visible = $true
-        $n.ShowBalloonTip(10000)
-        Start-Sleep -Seconds 10
-        $n.Dispose()
-    } catch { }
 }
 
 function New-TempDir {
@@ -396,7 +379,7 @@ function Install-Node {
         try {
             $checksums = Join-Path $tmp "SHASUMS256.txt"
             Download-File "$base/$ver/$name.zip" $zip
-            Download-File "$base/$ver/SHASUMS256.txt" $checksums
+            Download-File "https://nodejs.org/dist/$ver/SHASUMS256.txt" $checksums
             $checksumLine = Select-String -Path $checksums -Pattern ("^([a-fA-F0-9]{64})\s+\*?" + [regex]::Escape($name + ".zip") + "$") | Select-Object -First 1
             if (-not $checksumLine) { throw "В манифесте Node.js отсутствует SHA-256 для $name.zip." }
             $hashMatch = [regex]::Match($checksumLine.Line, '^([a-fA-F0-9]{64})\s+\*?')
@@ -1164,61 +1147,6 @@ function Do-Update($eq, $cfg, [switch]$OnlyManaged) {
     return @{ repo = $repo; plugins = $changed; built = $built }
 }
 
-function Invoke-Auto {
-    if ((Test-Path $LogFile) -and (Get-Item $LogFile).Length -gt 1MB) { Remove-Item $LogFile -Force }
-    Start-Transcript -Path $LogFile -Append | Out-Null
-    $lock = Join-Path $env:TEMP "equicord-autoupdate.lock"
-    $haveLock = $false
-    try {
-        Write-Host ("=== Автообновление {0} ===" -f (Get-Date))
-        if ((Test-Path $lock) -and (((Get-Date) - (Get-Item $lock).LastWriteTime).TotalMinutes -lt 60)) {
-            Warn "Другое обновление уже выполняется."
-            return
-        }
-        Set-Content $lock (Get-Date).ToString()
-        $haveLock = $true
-
-        $cfg = Load-Config
-        Apply-Proxy $cfg
-        $eq = $cfg.equicordPath
-        if (-not $eq -or -not (Test-PathDriveAvailable $eq) -or -not (Test-PathSafe (Join-Path $eq "package.json"))) {
-            throw "Equicord не найден по сохранённому пути '$eq'. Подключите нужный диск или запустите установщик для выбора новой папки."
-        }
-        if (-not (Test-Cmd git) -or -not (Test-Cmd node) -or (Get-NodeMajor) -lt 22 -or -not (Test-Cmd pnpm)) {
-            throw "Git, Node.js 22+ или pnpm не найдены. Откройте установщик вручную, чтобы восстановить зависимости."
-        }
-
-        $res = Do-Update $eq $cfg
-
-        $dv = Get-DiscordVersion
-        $discordUpdated = ($cfg.discordVersion -and $dv -and $dv -ne $cfg.discordVersion)
-        $cfg.discordVersion = $dv
-        Save-Config $cfg
-
-        $msg = @()
-        if ($res.built) {
-            $what = @()
-            if ($res.repo) { $what += "Equicord" }
-            if ($res.plugins.Count -gt 0) { $what += "плагины: " + ($res.plugins -join ", ") }
-            $msg += "Обновлено: " + ($what -join "; ") + ". Нажмите Ctrl+R в Discord."
-        }
-        if ($cfg.injected -and @(Get-PatchedDiscord).Count -eq 0) {
-            $msg += "Equicord пропал из Discord (обычно после обновления Discord). Откройте Equicord Plugin Hub и выберите кнопка «Починить»."
-        }
-        if ($msg.Count -gt 0) { Notify "Equicord" ($msg -join " ") }
-    } catch {
-        $ru = Get-RuError $_
-        Err $ru
-        Notify "Equicord: ошибка автообновления" $ru
-    } finally {
-        Remove-TempDirs
-        if ($haveLock) { Remove-Item $lock -Force -ErrorAction SilentlyContinue }
-        Stop-Transcript | Out-Null
-    }
-}
-
-# ---------- ярлык и копия установщика ----------
-# копия лежит в папке данных, поэтому скачанный файл можно удалить, а ярлык и автообновление продолжат работать
 function New-Shortcuts {
     $copy = Save-SelfCopy
     if (-not (Test-Path $copy)) { Warn "Не удалось создать копию установщика для ярлыка."; return }
@@ -1920,7 +1848,6 @@ function Inject-Equicord($eq, $cfg) {
 }
 Use-LocalTools
 try {
-    if ($Auto) { Invoke-Auto; exit 0 }
     $cfg = Load-Config
     if ($env:EQ_SET -eq '1') {
         $cfg.pluginSource = if ($env:EQ_SOURCE) { $env:EQ_SOURCE } else { $DefaultSource }
