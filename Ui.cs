@@ -192,6 +192,7 @@ partial class Hub {
         i.RedirectStandardOutput = i.RedirectStandardError = true;
         i.StandardOutputEncoding = i.StandardErrorEncoding = Encoding.UTF8;
         var env = i.EnvironmentVariables;
+        env["EQ_GUI"] = "1";
         env["EQ_SET"] = loaded ? "1" : "0"; env["EQ_SOURCE"] = source.Text.Trim(); env["EQ_PROXY"] = proxy.Text.Trim();
         env["EQ_AUTOUPD"] = autoUpd.Checked ? "1" : "0"; env["EQ_AUTONEW"] = autoNew.Checked ? "1" : "0";
         env["EQ_PICK"] = string.Join("|", list.CheckedItems.Cast<object>().Select(o => o.ToString().Split(new[] { ' ' })[0]).ToArray());
