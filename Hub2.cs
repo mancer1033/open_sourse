@@ -1,0 +1,57 @@
+using System; using System.Collections.Generic; using System.Diagnostics; using System.Drawing; using System.Drawing.Drawing2D;
+using System.IO; using System.Linq; using System.Text; using System.Windows.Forms;
+
+[assembly: System.Reflection.AssemblyTitle("Equicord Plugin Hub")]
+[assembly: System.Reflection.AssemblyVersion("2.0.0.0")]
+partial class Hub : Form {
+    static string Engine() {
+        var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "EquicordInstaller");
+        Directory.CreateDirectory(dir);
+        var file = Path.Combine(dir, "engine.ps1");
+        using (var s = typeof(Hub).Assembly.GetManifestResourceStream("engine.ps1"))
+        using (var f = File.Create(file)) s.CopyTo(f);
+        return file;
+    }
+    static ProcessStartInfo Ps(string args) {
+        var i = new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -File \"" + Engine() + "\" " + args);
+        i.UseShellExecute = false; i.CreateNoWindow = true;
+        i.EnvironmentVariables["EQ_SELF"] = Application.ExecutablePath;
+        return i;
+    }
+    [STAThread] static void Main(string[] a) {
+        if (a.Contains("-auto")) { Application.EnableVisualStyles(); RunAutoCheck(); return; }
+        Application.EnableVisualStyles();
+        Application.Run(new Hub());
+    }
+
+    public static string RunSync(string args, out bool ok) {
+        ok = false;
+        try {
+            var i = Ps(args);
+            i.RedirectStandardOutput = i.RedirectStandardError = true;
+            i.StandardOutputEncoding = i.StandardErrorEncoding = Encoding.UTF8;
+            using (var p = Process.Start(i)) {
+                string o = p.StandardOutput.ReadToEnd(); p.StandardError.ReadToEnd();
+                p.WaitForExit(20 * 60 * 1000);
+                ok = p.ExitCode == 0;
+                return o;
+            }
+        } catch { return ""; }
+    }
+
+    static void RunAutoCheck() {
+        bool ok; var outp = RunSync("-Action check", out ok);
+        if (!ok) return;
+        bool core = false; var plUpd = new List<string>(); var newPl = new List<string>(); bool missing = false;
+        foreach (var raw in outp.Split('\n')) {
+            var t = raw.TrimEnd('\r'); if (t.Length == 0) continue;
+            var f = t.Split('|');
+            if (f[0] == "@@COREUPD" && f.Length == 2) core = f[1] == "1";
+            else if (f[0] == "@@PLUPD" && f.Length == 2) plUpd.Add(f[1]);
+            else if (f[0] == "@@NEWPL" && f.Length == 2) newPl.Add(f[1]);
+            else if (f[0] == "@@MISSING") missing = true;
+        }
+        if (!core && plUpd.Count == 0 && newPl.Count == 0 && !missing) return;
+        using (var dlg = new UpdatePrompt(core, plUpd, newPl, missing)) Application.Run(dlg);
+    }
+}
