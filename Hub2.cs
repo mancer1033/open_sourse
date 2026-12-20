@@ -2,7 +2,11 @@ using System; using System.Collections.Generic; using System.Diagnostics; using 
 using System.IO; using System.Linq; using System.Text; using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("Equicord Plugin Hub")]
-[assembly: System.Reflection.AssemblyVersion("2.0.0.0")]
+[assembly: System.Reflection.AssemblyProduct("Equicord Plugin Hub")]
+[assembly: System.Reflection.AssemblyCompany("mancer1033")]
+[assembly: System.Reflection.AssemblyDescription("Installer and update manager for Equicord and user-selected plugins.")]
+[assembly: System.Reflection.AssemblyVersion("2.0.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.0.1.0")]
 partial class Hub : Form {
     static string Engine() {
         var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "EquicordInstaller");
@@ -15,8 +19,13 @@ partial class Hub : Form {
         return file;
     }
     static ProcessStartInfo Ps(string args) {
-        var i = new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy RemoteSigned -File \"" + Engine() + "\" " + args);
-        i.UseShellExecute = false; i.CreateNoWindow = true;
+        // PowerShell runs in a visible console for user-initiated operations.
+        // Do not override machine/user execution policy; the embedded script is extracted locally.
+        var i = new ProcessStartInfo("powershell.exe", "-NoProfile -File \"" + Engine() + "\" " + args);
+        i.UseShellExecute = false;
+        i.CreateNoWindow = false;
+        i.WindowStyle = ProcessWindowStyle.Normal;
+        i.WorkingDirectory = Path.GetDirectoryName(Application.ExecutablePath);
         i.EnvironmentVariables["EQ_SELF"] = Application.ExecutablePath;
         return i;
     }
