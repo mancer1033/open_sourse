@@ -42,8 +42,10 @@ partial class Hub : Form {
                 p.BeginErrorReadLine();
 
                 if (!p.WaitForExit(20 * 60 * 1000)) {
-                    try { p.Kill(); } catch { }
-                    p.WaitForExit();
+                    try {
+                        p.Kill();
+                        p.WaitForExit(5000);
+                    } catch { }
                     lock (sync) {
                         if (error.Length > 0) output.AppendLine(error.ToString());
                         output.AppendLine("ОШИБКА: превышено время ожидания выполнения PowerShell.");
