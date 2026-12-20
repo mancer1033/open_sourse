@@ -21,12 +21,18 @@ partial class Hub : Form {
         return i;
     }
     [STAThread] static void Main(string[] a) {
-        if (a.Contains("-auto")) { Appli    public static string RunSync(string args, out bool ok) {
+        if (a.Contains("-auto")) { Application.EnableVisualStyles(); RunAutoCheck(); return; }
+        Application.EnableVisualStyles();
+        Application.Run(new Hub());
+    }
+
+    public static string RunSync(string args, out bool ok) {
         ok = false;
         try {
             var i = Ps(args);
             i.RedirectStandardOutput = i.RedirectStandardError = true;
             i.StandardOutputEncoding = i.StandardErrorEncoding = Encoding.UTF8;
+            i.EnvironmentVariables["EQ_GUI"] = "1";
             using (var p = Process.Start(i)) {
                 var output = new StringBuilder();
                 var error = new StringBuilder();
@@ -62,13 +68,7 @@ partial class Hub : Form {
                 }
             }
         } catch { return ""; }
-    }ForExit(20 * 60 * 1000);
-                ok = p.ExitCode == 0;
-                return o;
-            }
-        } catch { return ""; }
     }
-
     static void RunAutoCheck() {
         bool ok; var outp = RunSync("-Action check", out ok);
         if (!ok) return;
