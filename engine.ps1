@@ -217,6 +217,7 @@ function Download-File([string]$url, [string]$out) {
     }
 
     # Обрабатываем перенаправления вручную: ни один переход не может понизить HTTPS до HTTP.
+    $reason = ""
     for ($redirect = 0; $redirect -le 5; $redirect++) {
         $response = $null
         try {
@@ -257,19 +258,31 @@ function Download-File([string]$url, [string]$out) {
             if ((Test-Path -LiteralPath $out) -and (Get-Item -LiteralPath $out).Length -gt 0) { return }
             throw "Сервер вернул пустой файл."
         } catch {
+            $reason = $_.Exception.Message
             if ($_.Exception.Response) {
                 try { $_.Exception.Response.Close() } catch { }
             }
-            throw "Не удалось скачать файл с сайта $($currentUri.Host): $(Get-RuReason $_.Exception.Message)."
+            break
         } finally {
             if ($response) { $response.Dispose() }
         }
     }
 
-    throw "Слишком много перенаправлений при загрузке с $($currentUri.Host)."
-}
+    # Резервный клиент сохраняет прежнюю совместимость, но также запрещает HTTP-перенаправления.
+    Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
+    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+    if ($curl) {
+        $oldPreference = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            & $curl.Source -L --fail --silent --show-error --retry 2 --proto "=https" --proto-redir "=https" -A "EquicordInstaller" -o $out $url 2>$null
+            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $out) -and (Get-Item -LiteralPath $out).Length -gt 0) { return }
+        } finally { $ErrorActionPreference = $oldPreference }
+        Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
+    }
 
-# пробует по очереди несколько адресов (основной и зеркала)
+    throw "Не удалось скачать файл с сайта $($currentUri.Host): $(Get-RuReason $reason)."
+}
 function Download-Any([string[]]$urls, [string]$out) {
     $last = $null
     foreach ($u in $urls) {
