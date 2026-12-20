@@ -100,10 +100,11 @@ partial class Hub {
         source = Add(p2, new TextBox { BackColor = G.Card, ForeColor = G.Txt }, 24, 50, 692, 28);
         Lbl(p2, "Прокси (пусто = без прокси)", 24, 96, 600, 24, 10, G.Dim);
         proxy = Add(p2, new TextBox { BackColor = G.Card, ForeColor = G.Txt }, 24, 122, 692, 28);
-        autoUpd = Add(p2, new CheckBox { Text = "Автообновление в фоне", Checked = true }, 24, 170, 600, 30);
-        autoNew = Add(p2, new CheckBox { Text = "Автоматически ставить новые плагины из источника", Checked = true }, 24, 204, 600, 30);
-        Act(p2, "Сохранить", 24, 256, 180, 44, G.Accent, () => Run("settings"));
-        Act(p2, "Создать ярлык", 216, 256, 180, 44, G.Card, () => Run("shortcut"));
+        autoUpd = Add(p2, new CheckBox { Text = "Автопроверка при входе и каждые 6 часов", Checked = false }, 24, 170, 680, 30);
+        Lbl(p2, "Проверка и установка открывают видимое окно PowerShell.", 24, 198, 680, 18, 8, G.Dim);
+        autoNew = Add(p2, new CheckBox { Text = "Автоматически ставить новые плагины из источника", Checked = true }, 24, 224, 680, 30);
+        Act(p2, "Сохранить", 24, 272, 180, 44, G.Accent, () => Run("settings"));
+        Act(p2, "Создать ярлык", 216, 272, 180, 44, G.Card, () => Run("shortcut"));
 
         status = Lbl(this, "Готов", 24, 408, 890, 24, 10, G.Txt);
         bar = Add(this, new Canvas(), 24, 436, 892, 12);
@@ -118,7 +119,7 @@ partial class Hub {
         splash = Add(this, new Canvas { BackColor = G.Bg, Visible = false }, 0, 0, 940, 400);
         Lbl(splash, "Первая\nустановка", 40, 40, 300, 110, 26, G.Txt);
         Lbl(splash, "Найду Discord, скачаю всё нужное, соберу и применю. Discord перезапустится.", 44, 160, 300, 80, 10, G.Dim);
-        firstAuto = Add(splash, new CheckBox { Text = "Автообновление в фоне", Checked = true }, 44, 236, 300, 26);
+        firstAuto = Add(splash, new CheckBox { Text = "Проверять при входе и каждые 6 часов", Checked = false }, 44, 236, 330, 26);
         Lbl(splash, "Прокси, если сайты не открываются", 44, 266, 300, 20, 9, G.Dim);
         firstProxy = Add(splash, new TextBox { BackColor = G.Card, ForeColor = G.Txt }, 44, 288, 250, 26);
         start = Btn(splash, "Начать установку", 44, 322, 250, 42, G.Accent, () => { autoUpd.Checked = firstAuto.Checked; proxy.Text = firstProxy.Text; Run("setup"); });
@@ -192,6 +193,7 @@ partial class Hub {
         i.RedirectStandardOutput = i.RedirectStandardError = true;
         i.StandardOutputEncoding = i.StandardErrorEncoding = Encoding.UTF8;
         var env = i.EnvironmentVariables;
+        env["EQ_GUI"] = "1";
         env["EQ_SET"] = loaded ? "1" : "0"; env["EQ_SOURCE"] = source.Text.Trim(); env["EQ_PROXY"] = proxy.Text.Trim();
         env["EQ_AUTOUPD"] = autoUpd.Checked ? "1" : "0"; env["EQ_AUTONEW"] = autoNew.Checked ? "1" : "0";
         env["EQ_PICK"] = string.Join("|", list.CheckedItems.Cast<object>().Select(o => o.ToString().Split(new[] { ' ' })[0]).ToArray());

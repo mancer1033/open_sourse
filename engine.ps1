@@ -3,13 +3,12 @@
   Equicord Plugin Hub — установка и автообновление плагинов для Equicord (Discord), всё в одном файле.
   Плагины берутся из репозитория https://github.com/mancer1033/plugins
   Всё остальное (Git, Node.js, pnpm, Equicord) скачивается автоматически. Права администратора не нужны.
-  Тихий режим для планировщика: -Auto
+  Плановые проверки обновлений выполняет GUI-лаунчер после явного включения пользователем.
 #>
 param(
     [string]$Source = "",        # свой источник плагинов: папка / архив / GitHub-репозиторий / zip-ссылка
     [string]$EquicordPath = "",  # куда скачать Equicord (по умолчанию C:\Users\<вы>\Equicord)
     [string]$Proxy = "",         # прокси, например http://127.0.0.1:8080
-    [switch]$Auto,
     [string]$Action = ""
 )
 
@@ -39,7 +38,6 @@ $SelfPath   = $env:EQ_SELF
 $DataDir    = Join-Path $env:LOCALAPPDATA "EquicordInstaller"
 $ToolsDir   = Join-Path $DataDir "tools"
 $ConfigFile = Join-Path $DataDir "config.json"
-$LogFile    = Join-Path $DataDir "update.log"
 $RepoUrl    = "https://github.com/Equicord/Equicord.git"
 $DefaultSource = "https://github.com/mancer1033/plugins"
 $TaskName   = "EquicordPluginsAutoUpdate"
@@ -134,21 +132,6 @@ function GitOut([string]$cwd, [string[]]$a) {
     } finally { $ErrorActionPreference = $old }
 }
 
-function Notify([string]$title, [string]$text) {
-    if (-not $Auto) { return }
-    try {
-        Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-        $n = New-Object System.Windows.Forms.NotifyIcon
-        $n.Icon = [System.Drawing.SystemIcons]::Information
-        $n.BalloonTipTitle = $title
-        $n.BalloonTipText = $text
-        $n.Visible = $true
-        $n.ShowBalloonTip(10000)
-        Start-Sleep -Seconds 10
-        $n.Dispose()
-    } catch { }
-}
-
 function New-TempDir {
     $d = Join-Path $env:TEMP ("eqinst_" + [guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $d | Out-Null
@@ -210,27 +193,64 @@ public static class ConsoleFontHelper {
 # ---------- скачивание ----------
 # сначала встроенный способ PowerShell, при неудаче — curl.exe (есть в Windows 10/11)
 function Download-File([string]$url, [string]$out) {
-    $old = $ProgressPreference
-    $ProgressPreference = "SilentlyContinue"      # без полосы прогресса: она сильно замедляет загрузку
-    $reason = ""
-    try {
-        try {
-            Invoke-WebRequest -Uri $url -OutFile $out -UseBasicParsing -Headers @{ "User-Agent" = "EquicordInstaller" }
-            return
-        } catch { $reason = $_.Exception.Message }
+    $currentUri = $null
+    try { $currentUri = [uri]$url } catch { throw "Некорректная ссылка для загрузки." }
+    if (-not $currentUri.IsAbsoluteUri -or $currentUri.Scheme -ne "https") {
+        throw "Загрузка разрешена только по защищённому HTTPS-соединению."
+    }
 
-        Remove-Item $out -Force -ErrorAction SilentlyContinue
-        $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
-        if ($curl) {
-            $o = $ErrorActionPreference
-            $ErrorActionPreference = "Continue"
-            try { & $curl.Source -L --fail --silent --show-error --retry 2 -A "EquicordInstaller" -o $out $url 2>$null }
-            finally { $ErrorActionPreference = $o }
-            if ($LASTEXITCODE -eq 0 -and (Test-Path $out) -and (Get-Item $out).Length -gt 0) { return }
-            Remove-Item $out -Force -ErrorAction SilentlyContinue
+    # Обрабатываем перенаправления вручную: ни один переход не может понизить HTTPS до HTTP.
+    $reason = ""
+    for ($redirect = 0; $redirect -le 5; $redirect++) {
+        $response = $null
+        try {
+            $request = [Net.HttpWebRequest]::Create($currentUri)
+            $request.AllowAutoRedirect = $false
+            $request.UserAgent = "EquicordInstaller"
+            $request.Timeout = 120000
+            $request.ReadWriteTimeout = 120000
+            $response = $request.GetResponse()
+            $status = [int]$response.StatusCode
+
+            if ($status -ge 300 -and $status -lt 400) {
+                $location = $response.Headers["Location"]
+                if ([string]::IsNullOrWhiteSpace($location)) { throw "Сервер вернул перенаправление без адреса." }
+                $nextUri = [uri]::new($currentUri, $location)
+                if ($nextUri.Scheme -ne "https") { throw "Сервер попытался перенаправить загрузку на незашифрованное HTTP-соединение." }
+                $currentUri = $nextUri
+                continue
+            }
+            if ($status -lt 200 -or $status -ge 300) { throw "Сервер вернул HTTP $status." }
+
+            $inputStream = $response.GetResponseStream()
+            $outputStream = [IO.File]::Open($out, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try { $inputStream.CopyTo($outputStream) }
+            finally { $outputStream.Dispose(); $inputStream.Dispose() }
+
+            if ((Test-Path -LiteralPath $out) -and (Get-Item -LiteralPath $out).Length -gt 0) { return }
+            throw "Сервер вернул пустой файл."
+        } catch {
+            $reason = $_.Exception.Message
+            if ($_.Exception.Response) { try { $_.Exception.Response.Close() } catch { } }
+            break
+        } finally {
+            if ($response) { $response.Dispose() }
         }
-    } finally { $ProgressPreference = $old }
-    throw "Не удалось скачать файл с сайта $(([uri]$url).Host): $(Get-RuReason $reason)."
+    }
+
+    # Резервный клиент сохраняет прежнюю совместимость, но также запрещает HTTP-перенаправления.
+    Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
+    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+    if ($curl) {
+        $oldPreference = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            & $curl.Source -L --max-redirs 5 --fail --silent --show-error --retry 2 --proto "=https" --proto-redir "=https" -A "EquicordInstaller" -o $out $url 2>$null
+            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $out) -and (Get-Item -LiteralPath $out).Length -gt 0) { return }
+        } finally { $ErrorActionPreference = $oldPreference }
+        Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
+    }
+    throw "Не удалось скачать файл с сайта $($currentUri.Host): $(Get-RuReason $reason)."
 }
 
 # пробует по очереди несколько адресов (основной и зеркала)
@@ -296,17 +316,26 @@ function Test-Host([string]$h, [int]$port = 443, [int]$ms = 6000) {
 # ---------- установка нужных программ (без прав администратора) ----------
 function Install-Git {
     Info "Git не найден — скачиваю портативную версию (MinGit)..."
-    $url = $null
-    try {
-        $rel = Get-Json "https://api.github.com/repos/git-for-windows/git/releases/latest"
-        $asset = $rel.assets | Where-Object { $_.name -match '^MinGit-[\d\.]+-64-bit\.zip$' } | Select-Object -First 1
-        if ($asset) { $url = $asset.browser_download_url }
-    } catch { Warn "Не удалось узнать последнюю версию Git, беру проверенную версию." }
-    if (-not $url) { $url = "https://github.com/git-for-windows/git/releases/download/v2.47.1.windows.1/MinGit-2.47.1-64-bit.zip" }
+    $release = $null
+    try { $release = Get-Json "https://api.github.com/repos/git-for-windows/git/releases/latest" }
+    catch { throw "Не удалось получить официальный манифест Git for Windows. Загрузка MinGit отменена без проверки SHA-256." }
+
+    $arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "64-bit" }
+    $assetPattern = if ($arch -eq "arm64") { '^MinGit-[\d\.]+-arm64\.zip$' } else { '^MinGit-[\d\.]+-64-bit\.zip$' }
+    $asset = $release.assets | Where-Object { $_.name -match $assetPattern } | Select-Object -First 1
+    if (-not $asset -or $asset.digest -notmatch '^sha256:([a-fA-F0-9]{64})$') {
+        throw "Официальный релиз Git for Windows не предоставил SHA-256 для MinGit. Загрузка отменена."
+    }
+    $url = [string]$asset.browser_download_url
+    $expectedHash = $Matches[1].ToLowerInvariant()
 
     $tmp = New-TempDir
     $zip = Join-Path $tmp "mingit.zip"
     Download-File $url $zip
+    $actualHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualHash -ne $expectedHash) {
+        throw "Контрольная сумма MinGit не совпала с официальным манифестом GitHub. Архив не будет распакован."
+    }
     Info "Распаковываю Git..."
     $dest = Join-Path $ToolsDir "git"
     if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
@@ -343,7 +372,31 @@ function Install-Node {
 
     $tmp = New-TempDir
     $zip = Join-Path $tmp "node.zip"
-    Download-Any @($bases | ForEach-Object { "$_/$ver/$name.zip" }) $zip
+    $ex = Join-Path $tmp "x"
+    $verified = $false
+    $lastDownloadError = $null
+    foreach ($base in $bases) {
+        try {
+            $checksums = Join-Path $tmp "SHASUMS256.txt"
+            Download-File "$base/$ver/$name.zip" $zip
+            Download-File "https://nodejs.org/dist/$ver/SHASUMS256.txt" $checksums
+            $checksumLine = Select-String -Path $checksums -Pattern ("^([a-fA-F0-9]{64})\s+\*?" + [regex]::Escape($name + ".zip") + "$") | Select-Object -First 1
+            if (-not $checksumLine) { throw "В манифесте Node.js отсутствует SHA-256 для $name.zip." }
+            $hashMatch = [regex]::Match($checksumLine.Line, '^([a-fA-F0-9]{64})\s+\*?')
+            if (-not $hashMatch.Success) { throw "Не удалось разобрать SHA-256 для $name.zip." }
+            $expectedHash = $hashMatch.Groups[1].Value.ToLowerInvariant()
+            $actualHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $expectedHash) { throw "Контрольная сумма архива Node.js не совпала." }
+            $verified = $true
+            break
+        } catch {
+            $lastDownloadError = $_
+            Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $checksums -Force -ErrorAction SilentlyContinue
+            Warn "Не удалось скачать или проверить Node.js через $(([uri]$base).Host); пробую следующий источник."
+        }
+    }
+    if (-not $verified) { throw "Не удалось скачать и проверить архив Node.js: $lastDownloadError" }
     Info "Распаковываю Node.js $ver (это может занять минуту)..."
     $ex = Join-Path $tmp "x"
     Expand-Zip $zip $ex
@@ -687,16 +740,6 @@ function Build-Equicord($eq, $cfg) {
     }
 }
 
-function Stop-Discord {
-    $running = Get-Process -Name "Discord", "DiscordCanary", "DiscordPTB", "DiscordDevelopment" -ErrorAction SilentlyContinue
-    if ($running) {
-        Info "Закрываю Discord..."
-        $running | Stop-Process -Force
-        Start-Sleep -Seconds 2
-    }
-}
-
-# последняя версия каждой ветки Discord; смена строки = Discord обновился
 function Get-DiscordVersion {
     $parts = foreach ($n in "Discord", "DiscordCanary", "DiscordPTB") {
         $root = Join-Path $env:LOCALAPPDATA $n
@@ -713,18 +756,6 @@ function Test-IsAdmin {
 }
 
 # ветки Discord, в которых Equicord реально внедрён (установщик подменяет app.asar, оригинал остаётся как _app.asar)
-function Get-PatchedDiscord {
-    $res = @()
-    foreach ($n in "Discord", "DiscordCanary", "DiscordPTB") {
-        $root = Join-Path $env:LOCALAPPDATA $n
-        $last = Get-ChildItem $root -Directory -Filter "app-*" -ErrorAction SilentlyContinue |
-                Sort-Object { try { [version]($_.Name -replace '^app-', '') } catch { [version]"0.0" } } |
-                Select-Object -Last 1
-        if ($last -and (Test-Path (Join-Path $last.FullName "resources\_app.asar"))) { $res += $n }
-    }
-    return $res
-}
-
 function Start-Discord {
     foreach ($n in "Discord", "DiscordCanary", "DiscordPTB") {
         $upd = Join-Path $env:LOCALAPPDATA "$n\Update.exe"
@@ -734,49 +765,6 @@ function Start-Discord {
 }
 
 # внедрение: меню установщика Equicord интерактивное, поэтому запускаем его в этом же окне, без конвейера
-function Inject-Equicord($eq, $cfg) {
-    if (Test-IsAdmin) {
-        Warn "Окно запущено от имени администратора. Из-за этого Discord и Equicord могут сломаться."
-        Warn "Закройте окно и откройте установщик обычным двойным кликом (не «Запуск от имени администратора»)."
-        if (-not (Ask-YesNo "Всё равно продолжить?" $false)) { return }
-    }
-    if (-not (Test-PathSafe (Join-Path $eq "dist"))) {
-        throw "Equicord ещё не собран (нет папки dist). Сначала выполните сборку: пункт 1 или 3 в меню."
-    }
-    if (-not (Get-DiscordVersion)) {
-        Warn "Discord не найден в стандартной папке. Установите его с https://discord.com/download, войдите в аккаунт и запустите установщик снова."
-        if (-not (Ask-YesNo "Всё равно запустить внедрение?" $false)) { return }
-    }
-    Stop-Discord
-    Write-Host ""
-    Info "Сейчас откроется меню программы Equilotl (оно на английском). Что делать:"
-    Write-Host "    1) Стрелками выберите вашу установку Discord (обычно Stable) и нажмите Enter."
-    Write-Host "    2) Выберите действие установки (Install / Patch) и нажмите Enter."
-    Write-Host "    3) Дождитесь сообщения об успехе и закройте меню."
-    Write-Host ""
-    $p = Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "pnpm inject" -WorkingDirectory $eq -Wait -PassThru
-    $p.WaitForExit()
-    if ($p.ExitCode -ne 0) {
-        throw "Внедрение завершилось с ошибкой (код $($p.ExitCode)). Если выше была ошибка про скачивание — проверьте VPN или прокси (вкладка «Настройки») и повторите кнопка «Починить»."
-    }
-
-    $patched = @(Get-PatchedDiscord)
-    if ($patched.Count -eq 0) {
-        Warn "Не вижу следов внедрения в Discord. Скорее всего, в меню не была выбрана установка."
-        Warn "Повторите кнопка «Починить» и выберите Discord и действие Install / Patch."
-        return
-    }
-    $cfg.injected = $true
-    $cfg.discordVersion = Get-DiscordVersion
-    Save-Config $cfg
-    Ok "Equicord внедрён в: $($patched -join ', ')."
-    if (Ask-YesNo "Запустить Discord сейчас?" $true) {
-        if (-not (Start-Discord)) { Warn "Не нашёл Discord для запуска — откройте его вручную." }
-    }
-    Info "Проверьте: в Discord откройте Настройки — внизу списка должна появиться вкладка Equicord."
-}
-
-# ---------- распаковка архивов ----------
 function Find-SevenZip {
     $c = @((Join-Path $ToolsDir "7zip\7z.exe"), "$env:ProgramFiles\7-Zip\7z.exe", "${env:ProgramFiles(x86)}\7-Zip\7z.exe")
     foreach ($p in $c) { if (Test-Path $p) { return $p } }
@@ -872,6 +860,9 @@ function Get-GitHubArchiveUrls([string]$src) {
 
 # превращает источник в локальную папку с плагинами (обновляя git/zip/архив)
 function Open-Source([string]$src) {
+    if ($src -match '^http://') {
+        throw "Для сетевого источника используйте HTTPS. Локальные папки и архивы по-прежнему поддерживаются."
+    }
     if ($src -match '^https?://') {
         if ($src -match '\.zip(\?.*)?$') {
             $tmp = New-TempDir
@@ -1050,24 +1041,6 @@ function Sync-Plugins($eq, $cfg, [string]$root, $only) {
     return $changed
 }
 
-function Select-Items($items, $names, $prompt) {
-    Write-Host ""
-    for ($i = 0; $i -lt $items.Count; $i++) { Write-Host ("  [{0}] {1}" -f ($i + 1), $names[$i]) }
-    $ans = Read-Host "$prompt (номера через запятую, Enter = все)"
-    if ([string]::IsNullOrWhiteSpace($ans)) { return @($items) }
-    $pick = @($ans -split '[,\s]+' | Where-Object { $_ -match '^\d+$' } |
-              ForEach-Object { [int]$_ - 1 } | Where-Object { $_ -ge 0 -and $_ -lt $items.Count })
-    return @($pick | ForEach-Object { $items[$_] })
-}
-
-function Ask-YesNo($q, $default = $true) {
-    $hint = if ($default) { "[Д/н]" } else { "[д/Н]" }
-    $a = Read-Host "$q $hint"
-    if ([string]::IsNullOrWhiteSpace($a)) { return $default }
-    return $a -match '^(y|д)'
-}
-
-# установка выбранных пользователем плагинов
 function Copy-Plugins($eq, $cfg) {
     $src  = Get-SourceSpec $cfg
     $root = Open-Source $src
@@ -1174,67 +1147,6 @@ function Do-Update($eq, $cfg, [switch]$OnlyManaged) {
     return @{ repo = $repo; plugins = $changed; built = $built }
 }
 
-function Invoke-Auto {
-    if ((Test-Path $LogFile) -and (Get-Item $LogFile).Length -gt 1MB) { Remove-Item $LogFile -Force }
-    Start-Transcript -Path $LogFile -Append | Out-Null
-    $lock = Join-Path $env:TEMP "equicord-autoupdate.lock"
-    $haveLock = $false
-    try {
-        Write-Host ("=== Автообновление {0} ===" -f (Get-Date))
-        if ((Test-Path $lock) -and (((Get-Date) - (Get-Item $lock).LastWriteTime).TotalMinutes -lt 60)) {
-            Warn "Другое обновление уже выполняется."
-            return
-        }
-        Set-Content $lock (Get-Date).ToString()
-        $haveLock = $true
-
-        $cfg = Load-Config
-        Apply-Proxy $cfg
-        $eq = $cfg.equicordPath
-        if (-not $eq -or -not (Test-PathDriveAvailable $eq) -or -not (Test-PathSafe (Join-Path $eq "package.json"))) {
-            throw "Equicord не найден по сохранённому пути '$eq'. Подключите нужный диск или запустите установщик для выбора новой папки."
-        }
-        if (-not (Test-Cmd git) -or -not (Test-Cmd node) -or (Get-NodeMajor) -lt 22 -or -not (Test-Cmd pnpm)) {
-            throw "Git, Node.js 22+ или pnpm не найдены. Откройте установщик вручную, чтобы восстановить зависимости."
-        }
-
-        $res = Do-Update $eq $cfg
-
-        $dv = Get-DiscordVersion
-        $discordUpdated = ($cfg.discordVersion -and $dv -and $dv -ne $cfg.discordVersion)
-        $cfg.discordVersion = $dv
-        Save-Config $cfg
-
-        $msg = @()
-        if ($res.built) {
-            $what = @()
-            if ($res.repo) { $what += "Equicord" }
-            if ($res.plugins.Count -gt 0) { $what += "плагины: " + ($res.plugins -join ", ") }
-            $msg += "Обновлено: " + ($what -join "; ") + ". Нажмите Ctrl+R в Discord."
-        }
-        if ($cfg.injected -and @(Get-PatchedDiscord).Count -eq 0) {
-            $msg += "Equicord пропал из Discord (обычно после обновления Discord). Откройте Equicord Plugin Hub и выберите кнопка «Починить»."
-        }
-        if ($msg.Count -gt 0) { Notify "Equicord" ($msg -join " ") }
-    } catch {
-        $ru = Get-RuError $_
-        Err $ru
-        Notify "Equicord: ошибка автообновления" $ru
-    } finally {
-        Remove-TempDirs
-        if ($haveLock) { Remove-Item $lock -Force -ErrorAction SilentlyContinue }
-        Stop-Transcript | Out-Null
-    }
-}
-
-# ---------- ярлык и копия установщика ----------
-# копия лежит в папке данных, поэтому скачанный файл можно удалить, а ярлык и автообновление продолжат работать
-function Save-SelfCopy {
-    $copy = Join-Path $DataDir "EquicordPluginHub.bat"
-    if ($SelfPath -and (Test-Path $SelfPath) -and ($SelfPath -ne $copy)) { Copy-Item $SelfPath $copy -Force }
-    return $copy
-}
-
 function New-Shortcuts {
     $copy = Save-SelfCopy
     if (-not (Test-Path $copy)) { Warn "Не удалось создать копию установщика для ярлыка."; return }
@@ -1261,24 +1173,6 @@ function New-Shortcuts {
 
 # ---------- планировщик ----------
 function Test-AutoEnabled { return [bool](Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) }
-
-function Enable-AutoUpdate {
-    # копия установщика остаётся в папке данных, поэтому исходный файл можно удалить или переместить
-    $copy = Save-SelfCopy
-    $ps   = (Get-Command powershell.exe).Source
-    $path = $copy.Replace("'", "''")
-    $cmd  = "`$t=[IO.File]::ReadAllText('$path',[Text.Encoding]::UTF8); `$i=`$t.IndexOf('#__PS__'+'START'); `$env:EQ_SELF='$path'; & ([scriptblock]::Create(`$t.Substring(`$i))) -Auto"
-    $arg  = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command `"$cmd`""
-    $action = New-ScheduledTaskAction -Execute $ps -Argument $arg
-    $t1 = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-    $t2 = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) `
-          -RepetitionInterval (New-TimeSpan -Hours 6) -RepetitionDuration (New-TimeSpan -Days 3650)
-    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries `
-          -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -MultipleInstances IgnoreNew
-    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @($t1, $t2) -Settings $settings `
-          -Description "Автообновление Equicord и пользовательских плагинов" -Force | Out-Null
-    Ok "Автообновление включено: при входе в Windows и каждые 6 часов."
-}
 
 function Disable-AutoUpdate {
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
@@ -1876,26 +1770,57 @@ VQw0hMV7hi0jRAF0B0fnNg+LrP1vOWAWYRUDCwIBL70AnsVisVgsFovFYrFYLBaLxWKx9Mn/BxD/In6/
 
 
 function Ask-YesNo($q, $default = $true) {
-    if ($q -match 'Включить автообновление') { return $env:EQ_AUTOUPD -eq '1' }
-    if ($q -match '^Удалить|ваши собственные') { return $true }
-    return $default
+    if ($env:EQ_GUI -eq '1') {
+        if ($q -match 'Включить автообновление') { return $env:EQ_AUTOUPD -eq '1' }
+        # GUI уже запросил подтверждение перед запуском destructive action.
+        if ($q -match '^Удалить|ваши собственные') { return $true }
+        return $default
+    }
+    $hint = if ($default) { "[Д/н]" } else { "[д/Н]" }
+    $answer = Read-Host "$q $hint"
+    if ([string]::IsNullOrWhiteSpace($answer)) { return $default }
+    return $answer -match '^(y|д)'
 }
 function Select-Items($items, $names, $prompt) {
-    $pick = $env:EQ_PICK -split '\|'
-    return @($items | Where-Object { $n = if ($_ -is [string]) { $_ } else { $_.Name }; $pick -contains $n })
+    if ($env:EQ_GUI -eq '1') {
+        $pick = @($env:EQ_PICK -split '\|' | Where-Object { $_ })
+        return @($items | Where-Object {
+            $name = if ($_ -is [string]) { $_ } else { $_.Name }
+            $pick -contains $name
+        })
+    }
+    Write-Host ""
+    for ($i = 0; $i -lt $items.Count; $i++) {
+        Write-Host ("  [{0}] {1}" -f ($i + 1), $names[$i])
+    }
+    $answer = Read-Host "$prompt (номера через запятую, Enter = все)"
+    if ([string]::IsNullOrWhiteSpace($answer)) { return @($items) }
+    $indices = @($answer -split '[,\s]+' | Where-Object { $_ -match '^\d+$' } |
+        ForEach-Object { [int]$_ - 1 } | Where-Object { $_ -ge 0 -and $_ -lt $items.Count })
+    return @($indices | ForEach-Object { $items[$_] })
 }
 function Save-SelfCopy {
+    if ([string]::IsNullOrWhiteSpace($SelfPath) -or -not (Test-Path -LiteralPath $SelfPath -PathType Leaf)) {
+        throw "Не удалось определить исходный файл Equicord Plugin Hub."
+    }
     $copy = Join-Path $DataDir "EquicordPluginHub.exe"
-    if ($SelfPath -ne $copy) { Copy-Item $SelfPath $copy -Force }
+    $sourcePath = [IO.Path]::GetFullPath($SelfPath)
+    $targetPath = [IO.Path]::GetFullPath($copy)
+    if (-not [string]::Equals($sourcePath, $targetPath, [StringComparison]::OrdinalIgnoreCase)) {
+        Copy-Item -LiteralPath $SelfPath -Destination $copy -Force
+    }
+    if (-not (Test-Path -LiteralPath $copy -PathType Leaf)) { throw "Не удалось подготовить копию установщика для автообновления." }
     return $copy
 }
 function Enable-AutoUpdate {
-    $action = New-ScheduledTaskAction -Execute (Save-SelfCopy) -Argument "-auto"
+    $copy = Save-SelfCopy
+    $action = New-ScheduledTaskAction -Execute $copy -Argument "-auto"
     $t1 = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
     $t2 = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Hours 6) -RepetitionDuration (New-TimeSpan -Days 3650)
-    $set = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
-    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @($t1, $t2) -Settings $set -Force | Out-Null
-    Ok "Автообновление включено."
+    $set = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -MultipleInstances IgnoreNew
+    $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @($t1, $t2) -Settings $set -Principal $principal -Description "Автообновление Equicord и пользовательских плагинов. Запускается от имени текущего пользователя без повышения прав." -Force | Out-Null
+    Ok "Автообновление включено: запуск от имени текущего пользователя при входе и каждые 6 часов."
 }
 function Find-Discord {
     $roots = foreach ($n in 'Discord', 'DiscordPTB', 'DiscordCanary') { Join-Path $env:LOCALAPPDATA $n; Join-Path $env:ProgramData "$env:USERNAME\$n" }
@@ -1923,7 +1848,6 @@ function Inject-Equicord($eq, $cfg) {
 }
 Use-LocalTools
 try {
-    if ($Auto) { Invoke-Auto; exit 0 }
     $cfg = Load-Config
     if ($env:EQ_SET -eq '1') {
         $cfg.pluginSource = if ($env:EQ_SOURCE) { $env:EQ_SOURCE } else { $DefaultSource }
