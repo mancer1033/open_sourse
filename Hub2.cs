@@ -8,31 +8,59 @@ partial class Hub : Form {
         var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "EquicordInstaller");
         Directory.CreateDirectory(dir);
         var file = Path.Combine(dir, "engine.ps1");
-        using (var s = typeof(Hub).Assembly.GetManifestResourceStream("engine.ps1"))
-        using (var f = File.Create(file)) s.CopyTo(f);
+        using (var s = typeof(Hub).Assembly.GetManifestResourceStream("engine.ps1")) {
+            if (s == null) throw new InvalidOperationException("В сборке отсутствует встроенный ресурс engine.ps1.");
+            using (var f = File.Create(file)) s.CopyTo(f);
+        }
         return file;
     }
     static ProcessStartInfo Ps(string args) {
-        var i = new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -File \"" + Engine() + "\" " + args);
+        var i = new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy RemoteSigned -File \"" + Engine() + "\" " + args);
         i.UseShellExecute = false; i.CreateNoWindow = true;
         i.EnvironmentVariables["EQ_SELF"] = Application.ExecutablePath;
         return i;
     }
     [STAThread] static void Main(string[] a) {
-        if (a.Contains("-auto")) { Application.EnableVisualStyles(); RunAutoCheck(); return; }
-        Application.EnableVisualStyles();
-        Application.Run(new Hub());
-    }
-
-    public static string RunSync(string args, out bool ok) {
+        if (a.Contains("-auto")) { Appli    public static string RunSync(string args, out bool ok) {
         ok = false;
         try {
             var i = Ps(args);
             i.RedirectStandardOutput = i.RedirectStandardError = true;
             i.StandardOutputEncoding = i.StandardErrorEncoding = Encoding.UTF8;
             using (var p = Process.Start(i)) {
-                string o = p.StandardOutput.ReadToEnd(); p.StandardError.ReadToEnd();
-                p.WaitForExit(20 * 60 * 1000);
+                var output = new StringBuilder();
+                var error = new StringBuilder();
+                var sync = new object();
+
+                p.OutputDataReceived += (s, e) => {
+                    if (e.Data != null) lock (sync) output.AppendLine(e.Data);
+                };
+                p.ErrorDataReceived += (s, e) => {
+                    if (e.Data != null) lock (sync) error.AppendLine(e.Data);
+                };
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+
+                if (!p.WaitForExit(20 * 60 * 1000)) {
+                    try { p.Kill(); } catch { }
+                    p.WaitForExit();
+                    lock (sync) {
+                        if (error.Length > 0) output.AppendLine(error.ToString());
+                        output.AppendLine("ОШИБКА: превышено время ожидания выполнения PowerShell.");
+                        return output.ToString();
+                    }
+                }
+
+                // The parameterless overload also waits for asynchronous output events to finish.
+                p.WaitForExit();
+                ok = p.ExitCode == 0;
+                lock (sync) {
+                    if (!ok && error.Length > 0) output.AppendLine(error.ToString());
+                    return output.ToString();
+                }
+            }
+        } catch { return ""; }
+    }ForExit(20 * 60 * 1000);
                 ok = p.ExitCode == 0;
                 return o;
             }
