@@ -210,34 +210,63 @@ public static class ConsoleFontHelper {
 # ---------- скачивание ----------
 # сначала встроенный способ PowerShell, при неудаче — curl.exe (есть в Windows 10/11)
 function Download-File([string]$url, [string]$out) {
-    $uri = $null
-    try { $uri = [uri]$url } catch { throw "Некорректная ссылка для загрузки." }
-    if (-not $uri.IsAbsoluteUri -or $uri.Scheme -ne "https") {
+    $currentUri = $null
+    try { $currentUri = [uri]$url } catch { throw "Некорректная ссылка для загрузки." }
+    if (-not $currentUri.IsAbsoluteUri -or $currentUri.Scheme -ne "https") {
         throw "Загрузка разрешена только по защищённому HTTPS-соединению."
     }
 
-    $old = $ProgressPreference
-    $ProgressPreference = "SilentlyContinue"
-    $reason = ""
-    try {
+    # Обрабатываем перенаправления вручную: ни один переход не может понизить HTTPS до HTTP.
+    for ($redirect = 0; $redirect -le 5; $redirect++) {
+        $response = $null
         try {
-            Invoke-WebRequest -Uri $uri -OutFile $out -UseBasicParsing -Headers @{ "User-Agent" = "EquicordInstaller" }
-            if ((Test-Path -LiteralPath $out) -and (Get-Item -LiteralPath $out).Length -gt 0) { return }
-            $reason = "Сервер вернул пустой файл."
-        } catch { $reason = $_.Exception.Message }
+            $request = [Net.HttpWebRequest]::Create($currentUri)
+            $request.AllowAutoRedirect = $false
+            $request.UserAgent = "EquicordInstaller"
+            $request.Timeout = 120000
+            $request.ReadWriteTimeout = 120000
+            $response = $request.GetResponse()
+            $status = [int]$response.StatusCode
 
-        Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
-        $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
-        if ($curl) {
-            $o = $ErrorActionPreference
-            $ErrorActionPreference = "Continue"
-            try { & $curl.Source -L --fail --silent --show-error --retry 2 --proto "=https" --proto-redir "=https" -A "EquicordInstaller" -o $out $uri.AbsoluteUri 2>$null }
-            finally { $ErrorActionPreference = $o }
-            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $out) -and (Get-Item -LiteralPath $out).Length -gt 0) { return }
-            Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
+            if ($status -ge 300 -and $status -lt 400) {
+                $location = $response.Headers["Location"]
+                if ([string]::IsNullOrWhiteSpace($location)) {
+                    throw "Сервер вернул перенаправление без адреса."
+                }
+                $nextUri = [uri]::new($currentUri, $location)
+                if ($nextUri.Scheme -ne "https") {
+                    throw "Сервер попытался перенаправить загрузку на незашифрованное HTTP-соединение."
+                }
+                $currentUri = $nextUri
+                continue
+            }
+
+            if ($status -lt 200 -or $status -ge 300) {
+                throw "Сервер вернул HTTP $status."
+            }
+
+            $inputStream = $response.GetResponseStream()
+            $outputStream = [IO.File]::Open($out, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try {
+                $inputStream.CopyTo($outputStream)
+            } finally {
+                $outputStream.Dispose()
+                $inputStream.Dispose()
+            }
+
+            if ((Test-Path -LiteralPath $out) -and (Get-Item -LiteralPath $out).Length -gt 0) { return }
+            throw "Сервер вернул пустой файл."
+        } catch {
+            if ($_.Exception.Response) {
+                try { $_.Exception.Response.Close() } catch { }
+            }
+            throw "Не удалось скачать файл с сайта $($currentUri.Host): $(Get-RuReason $_.Exception.Message)."
+        } finally {
+            if ($response) { $response.Dispose() }
         }
-    } finally { $ProgressPreference = $old }
-    throw "Не удалось скачать файл с сайта $($uri.Host): $(Get-RuReason $reason)."
+    }
+
+    throw "Слишком много перенаправлений при загрузке с $($currentUri.Host)."
 }
 
 # пробует по очереди несколько адресов (основной и зеркала)
@@ -357,10 +386,14 @@ function Install-Node {
     Download-File "https://nodejs.org/dist/$ver/SHASUMS256.txt" $checksums
     $checksumLine = Select-String -Path $checksums -Pattern ("^([a-fA-F0-9]{64})\s+\*?" + [regex]::Escape($name + ".zip") + "$") |
                     Select-Object -First 1
-    if (-not $checksumLine -or $checksumLine.Line -notmatch "^([a-fA-F0-9]{64})\s+\*?") {
+    if (-not $checksumLine) {
         throw "В официальном манифесте Node.js нет SHA-256 для $name.zip."
     }
-    $expectedHash = $Matches[1].ToLowerInvariant()
+    $hashMatch = [regex]::Match($checksumLine.Line, '^([a-fA-F0-9]{64})\s+\*?')
+    if (-not $hashMatch.Success) {
+        throw "Не удалось разобрать SHA-256 для $name.zip из официального манифеста Node.js."
+    }
+    $expectedHash = $hashMatch.Groups[1].Value.ToLowerInvariant()
     $actualHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actualHash -ne $expectedHash) {
         throw "Контрольная сумма архива Node.js не совпала. Архив не будет распакован."
