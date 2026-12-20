@@ -5,6 +5,7 @@ using System.IO; using System.Linq; using System.Text; using System.Windows.Form
 [assembly: System.Reflection.AssemblyProduct("Equicord Plugin Hub")]
 [assembly: System.Reflection.AssemblyCompany("mancer1033")]
 [assembly: System.Reflection.AssemblyDescription("Installer and update manager for Equicord and user-selected plugins.")]
+[assembly: System.Reflection.AssemblyCopyright("Copyright © 2026 mancer1033")]
 [assembly: System.Reflection.AssemblyVersion("2.0.1.0")]
 [assembly: System.Reflection.AssemblyFileVersion("2.0.1.0")]
 partial class Hub : Form {
