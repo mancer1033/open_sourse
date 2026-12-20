@@ -1,0 +1,55 @@
+name: Build Windows installer
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - "security/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Validate PowerShell syntax
+        shell: powershell
+        run: |
+          $tokens = $null
+          $errors = $null
+          $path = (Resolve-Path "engine.ps1").Path
+          $null = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_ }
+            exit 1
+          }
+
+      - name: Compile WinForms installer
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Path "dist" -Force | Out-Null
+          $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          if (-not (Test-Path $csc)) {
+            $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework\v4.0.30319\csc.exe"
+          }
+          if (-not (Test-Path $csc)) {
+            throw "The .NET Framework C# compiler was not found on this runner."
+          }
+          & $csc /nologo /target:winexe /out:dist\EquicordPluginHub.exe /win32icon:app.ico /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /resource:engine.ps1,engine.ps1 Hub2.cs Ui.cs UpdatePrompt.cs
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+      - name: Upload unsigned build
+        uses: actions/upload-artifact@v4
+        with:
+          name: EquicordPluginHub-windows-unsigned
+          path: dist/EquicordPluginHub.exe
+          if-no-files-found: error
