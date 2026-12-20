@@ -42,14 +42,66 @@ jobs:
           if (-not (Test-Path $csc)) {
             throw "The .NET Framework C# compiler was not found on this runner."
           }
-          & $csc /nologo /target:winexe /out:dist\EquicordPluginHub.exe /win32icon:app.ico /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /resource:engine.ps1,engine.ps1 Hub2.cs Ui.cs UpdatePrompt.cs
+          & $csc /nologo /target:winexe /out:dist\EquicordPluginHub.exe /win32icon:app.ico /win32manifest:app.manifest /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /resource:engine.ps1,engine.ps1 Hub2.cs Ui.cs UpdatePrompt.cs
           if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
           }
 
-      - name: Upload unsigned build
+      - name: Sign installer with publisher certificate
+        if: ${{ vars.ENABLE_WINDOWS_SIGNING == 'true' }}
+        shell: powershell
+        env:
+          WINDOWS_SIGNING_PFX_BASE64: ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 }}
+          WINDOWS_SIGNING_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_PFX_BASE64) -or
+              [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_PFX_PASSWORD)) {
+            throw "Signing is enabled but the certificate secrets are not configured."
+          }
+
+          $pfxPath = Join-Path $env:RUNNER_TEMP "equicord-signing.pfx"
+          try {
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_SIGNING_PFX_BASE64))
+            $kitPath = Join-Path ${env:ProgramFiles(x86)} "Windows Kits\10\bin"
+            $signTool = Get-ChildItem -LiteralPath $kitPath -Recurse -Filter signtool.exe |
+              Where-Object { $_.FullName -match "\\x64\\signtool\.exe$" } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1
+            if (-not $signTool) { throw "Windows SDK signtool.exe was not found." }
+
+            & $signTool.FullName sign /fd SHA256 /f $pfxPath /p $env:WINDOWS_SIGNING_PFX_PASSWORD /tr http://timestamp.digicert.com /td SHA256 dist\EquicordPluginHub.exe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            & $signTool.FullName verify /pa /v dist\EquicordPluginHub.exe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          finally {
+            Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Record SHA-256
+        shell: powershell
+        run: |
+          $hash = (Get-FileHash -LiteralPath "dist\EquicordPluginHub.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  EquicordPluginHub.exe" | Set-Content -LiteralPath "dist\SHA256SUMS.txt" -Encoding ASCII
+          Write-Host "EquicordPluginHub.exe SHA-256: $hash"
+
+      - name: Upload signed installer
+        if: ${{ vars.ENABLE_WINDOWS_SIGNING == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: EquicordPluginHub-windows-signed
+          path: |
+            dist/EquicordPluginHub.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Upload unsigned installer
+        if: ${{ vars.ENABLE_WINDOWS_SIGNING != 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: EquicordPluginHub-windows-unsigned
-          path: dist/EquicordPluginHub.exe
+          path: |
+            dist/EquicordPluginHub.exe
+            dist/SHA256SUMS.txt
           if-no-files-found: error
